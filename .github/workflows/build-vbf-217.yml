@@ -1,0 +1,144 @@
+name: Build Lysview 2.1.7 Patched VBF
+
+on:
+  workflow_dispatch:
+    inputs:
+      usb_version:
+        description: "Two uppercase version letters (e.g. AD, AE)"
+        required: true
+        default: "AD"
+      app_version:
+        description: "Version integer in app.conf (default 22, higher than 2.1.7's 21)"
+        required: true
+        default: "22"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Shrimpwoo/lysviewv2.1
+        run: |
+          git clone --depth 1 https://github.com/Shrimpwoo/lysviewv2.1 src
+          cd src && git log -1 --oneline
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build dependencies
+        run: |
+          pip install --upgrade pip
+          pip install ziglang pillow certifi "unicorn>=2"
+
+      - name: Apply 6 bug fixes and bump Version
+        working-directory: src
+        env:
+          APP_VER: ${{ inputs.app_version }}
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          with open("app.conf", "r", encoding="utf-8") as f:
+              conf = f.read()
+          new_ver = os.environ["APP_VER"].strip()
+          conf_new, n = re.subn(r"^(Version\s*=\s*)\d+", rf"\g<1>{new_ver}", conf, flags=re.M)
+          if n:
+              with open("app.conf", "w", encoding="utf-8") as f:
+                  f.write(conf_new)
+              print(f"[OK] app.conf Version -> {new_ver}")
+          else:
+              print("[SKIP] app.conf Version pattern not found")
+
+          path = "view/carplay.c"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          def replace_once(src, old, new, label):
+              if old in src:
+                  print(f"[OK] {label}")
+                  return src.replace(old, new, 1)
+              print(f"[SKIP] {label} (pattern not found)")
+              return src
+
+          code = replace_once(
+              code,
+              "static void place_touches(const u32 *a)\n{\n  u32 v[4], thread = word(is.input + 8);\n  if (is.input && peek(is.input + 0xC, v, 16) && memcmp(v, a, 16)) {",
+              "static void place_touches(const u32 *a)\n{\n  if (!is.input) return;\n  u32 v[4], thread = word(is.input + 8);\n  if (peek(is.input + 0xC, v, 16) && memcmp(v, a, 16)) {",
+              "place_touches null guard"
+          )
+
+          code = replace_once(
+              code,
+              "if (!h264_read_sps(&s, i.sps, i.sps_bytes) || s.width > FULL_W || s.height > FULL_H) {",
+              "if (!h264_read_sps(&s, i.sps, i.sps_bytes) || s.width <= 0 || s.height <= 0 || s.width > FULL_W || s.height > FULL_H) {",
+              "show_picture SPS bounds check"
+          )
+
+          code = replace_once(
+              code,
+              "  for (;;) {\n    if (player_gets == ALL) { Sleep(20); continue; }",
+              "  while (!ending) {\n    if (player_gets == ALL) { Sleep(20); continue; }",
+              "guard graceful exit"
+          )
+
+          code = replace_once(
+              code,
+              '    ring_lock = CreateMutexW(0, 0, L"DIPOQUEUELOCK"); ring_event = CreateEventW(0, 0, 0, L"DIPOQUEUEEVENT");\n    if (!(picture = ihu_alloc(RING)) || !ring_lock || !ring_event) return 0;\n    ring = r;',
+              '    HANDLE lk = CreateMutexW(0, 0, L"DIPOQUEUELOCK");\n    HANDLE ev = CreateEventW(0, 0, 0, L"DIPOQUEUEEVENT");\n    u8 *pic = ihu_alloc(RING);\n    if (!lk || !ev || !pic) { if (lk) CloseHandle(lk); if (ev) CloseHandle(ev); if (pic) ihu_free(pic); return 0; }\n    ring_lock = lk; ring_event = ev; picture = pic;\n    ring = r;',
+              "open_ring cleanup on failure"
+          )
+
+          old_read_ring_head = (
+              "  u32 end = seen, behind = (ring->put - at + RING) % RING;\n"
+              "  seen = ring->put;\n"
+              "  __sync_synchronize();"
+          )
+          new_read_ring_head = (
+              "  u32 end = ring->put;\n"
+              "  seen = end;\n"
+              "  __sync_synchronize();\n"
+              "  u32 behind = (end - at + RING) % RING;"
+          )
+          code = replace_once(code, old_read_ring_head, new_read_ring_head, "read_ring barrier order")
+
+          old_read_loop = (
+              "    if (at == RING && end != RING) at = 0;\n"
+              "    if (at == end || at + 4 == end) break;             /* nothing, or only its length */\n"
+              "    u32 n = *(volatile u32 *)(ring->data + at), from = at + 4, part = RING - from;\n"
+              "    if (!n || n > RING - 8) { LOGE(\"[ring] a length of %x at %u\", n, at); at = seen; lost = 1; break; }\n"
+              "    if (n < part) part = n;\n"
+              "    copy_fast(picture, (const void *)(ring->data + from), part);\n"
+              "    copy_fast(picture + part, (const void *)ring->data, n - part);\n"
+              "    u32 next = part < n ? ((n + 3) & ~3u) - part : from + ((n + 3) & ~3u);"
+          )
+          new_read_loop = (
+              "    u32 avail = (end - at + RING) % RING;\n"
+              "    if (avail <= 4) break;\n"
+              "    if (at >= RING || RING - at < 4) { LOGE(\"[ring] invalid offset %u\", at); at = end; lost = 1; break; }\n"
+              "    u32 n = *(volatile u32 *)(ring->data + at), from = (at + 4) % RING, part = RING - from;\n"
+              "    if (!n || n > RING - 8 || n + 4 > avail) { LOGE(\"[ring] a length of %x at %u\", n, at); at = end; lost = 1; break; }\n"
+              "    if (n < part) part = n;\n"
+              "    copy_fast(picture, (const void *)(ring->data + from), part);\n"
+              "    if (n > part) copy_fast(picture + part, (const void *)ring->data, n - part);\n"
+              "    u32 next = (from + ((n + 3u) & ~3u)) % RING;"
+          )
+          code = replace_once(code, old_read_loop, new_read_loop, "read_ring safe wraparound")
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(code)
+          EOF
+
+      - name: Build VBF package
+        working-directory: src
+        env:
+          USB_VER: ${{ inputs.usb_version }}
+        run: |
+          python build.py usb "$USB_VER"
+          ls -lh build/usb/
+
+      - name: Upload VBF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lysview-2.1.7-Patched-VBF
+          path: src/build/usb/*.vbf
