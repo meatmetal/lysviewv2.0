@@ -1,0 +1,50 @@
+name: Build CarPlay Full 60fps VBF
+
+on:
+  workflow_dispatch:
+    inputs:
+      usb_version:
+        description: "Two uppercase version letters (e.g. AA, AB)"
+        required: true
+        default: "AA"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Shrimpwoo/Volvo_Sensus_Carplay_Fullscreen_60fps
+        run: |
+          git clone --depth 1 --recurse-submodules https://github.com/Shrimpwoo/Volvo_Sensus_Carplay_Fullscreen_60fps src
+          cd src && git log -1 --oneline && ls -la
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build dependencies
+        run: |
+          pip install --upgrade pip
+          pip install ziglang pillow certifi
+
+      - name: Build VBF package
+        working-directory: src
+        env:
+          USB_VER: ${{ inputs.usb_version }}
+        run: |
+          if [ -f "carplay-core/build.py" ]; then
+            python carplay-core/build.py --app . usb "$USB_VER"
+          elif [ -f "build.py" ]; then
+            python build.py usb "$USB_VER"
+          else
+            echo "ERROR: build script not found"
+            ls -la
+            exit 1
+          fi
+          find . -name "*.vbf" -ls
+
+      - name: Upload VBF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarPlay-Full-60fps-VBF
+          path: src/**/*.vbf
