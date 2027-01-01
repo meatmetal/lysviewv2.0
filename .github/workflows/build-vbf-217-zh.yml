@@ -1,0 +1,424 @@
+name: Build Lysview 2.1.7 Chinese VBF
+
+on:
+  workflow_dispatch:
+    inputs:
+      usb_version:
+        description: "Two uppercase version letters (e.g. AE, AF)"
+        required: true
+        default: "AE"
+      app_version:
+        description: "Version integer in app.conf (default 23, higher than AD's 22)"
+        required: true
+        default: "23"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Shrimpwoo/lysviewv2.1
+        run: |
+          git clone --depth 1 https://github.com/Shrimpwoo/lysviewv2.1 src
+          cd src && git log -1 --oneline
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install build dependencies
+        run: |
+          pip install --upgrade pip
+          pip install ziglang pillow certifi "unicorn>=2"
+
+      - name: Apply 6 bug fixes, bump Version, and translate QML UI to Chinese
+        working-directory: src
+        env:
+          APP_VER: ${{ inputs.app_version }}
+        run: |
+          python3 - << 'EOF'
+          import os, re
+
+          # 1. Bump app.conf Version
+          with open("app.conf", "r", encoding="utf-8") as f:
+              conf = f.read()
+          new_ver = os.environ["APP_VER"].strip()
+          conf_new, n = re.subn(r"^(Version\s*=\s*)\d+", rf"\g<1>{new_ver}", conf, flags=re.M)
+          if n:
+              with open("app.conf", "w", encoding="utf-8") as f:
+                  f.write(conf_new)
+              print(f"[OK] app.conf Version -> {new_ver}")
+          else:
+              print("[SKIP] app.conf Version pattern not found")
+
+          # 2. Apply 6 stability fixes to view/carplay.c
+          path = "view/carplay.c"
+          with open(path, "r", encoding="utf-8") as f:
+              code = f.read()
+
+          def replace_once(src, old, new, label):
+              if old in src:
+                  print(f"[OK] {label}")
+                  return src.replace(old, new, 1)
+              print(f"[SKIP] {label} (pattern not found)")
+              return src
+
+          code = replace_once(
+              code,
+              "static void place_touches(const u32 *a)\n{\n  u32 v[4], thread = word(is.input + 8);\n  if (is.input && peek(is.input + 0xC, v, 16) && memcmp(v, a, 16)) {",
+              "static void place_touches(const u32 *a)\n{\n  if (!is.input) return;\n  u32 v[4], thread = word(is.input + 8);\n  if (peek(is.input + 0xC, v, 16) && memcmp(v, a, 16)) {",
+              "place_touches null guard"
+          )
+
+          code = replace_once(
+              code,
+              "if (!h264_read_sps(&s, i.sps, i.sps_bytes) || s.width > FULL_W || s.height > FULL_H) {",
+              "if (!h264_read_sps(&s, i.sps, i.sps_bytes) || s.width <= 0 || s.height <= 0 || s.width > FULL_W || s.height > FULL_H) {",
+              "show_picture SPS bounds check"
+          )
+
+          code = replace_once(
+              code,
+              "  for (;;) {\n    if (player_gets == ALL) { Sleep(20); continue; }",
+              "  while (!ending) {\n    if (player_gets == ALL) { Sleep(20); continue; }",
+              "guard graceful exit"
+          )
+
+          code = replace_once(
+              code,
+              '    ring_lock = CreateMutexW(0, 0, L"DIPOQUEUELOCK"); ring_event = CreateEventW(0, 0, 0, L"DIPOQUEUEEVENT");\n    if (!(picture = ihu_alloc(RING)) || !ring_lock || !ring_event) return 0;\n    ring = r;',
+              '    HANDLE lk = CreateMutexW(0, 0, L"DIPOQUEUELOCK");\n    HANDLE ev = CreateEventW(0, 0, 0, L"DIPOQUEUEEVENT");\n    u8 *pic = ihu_alloc(RING);\n    if (!lk || !ev || !pic) { if (lk) CloseHandle(lk); if (ev) CloseHandle(ev); if (pic) ihu_free(pic); return 0; }\n    ring_lock = lk; ring_event = ev; picture = pic;\n    ring = r;',
+              "open_ring cleanup on failure"
+          )
+
+          old_read_ring_head = (
+              "  u32 end = seen, behind = (ring->put - at + RING) % RING;\n"
+              "  seen = ring->put;\n"
+              "  __sync_synchronize();"
+          )
+          new_read_ring_head = (
+              "  u32 end = ring->put;\n"
+              "  seen = end;\n"
+              "  __sync_synchronize();\n"
+              "  u32 behind = (end - at + RING) % RING;"
+          )
+          code = replace_once(code, old_read_ring_head, new_read_ring_head, "read_ring barrier order")
+
+          old_read_loop = (
+              "    if (at == RING && end != RING) at = 0;\n"
+              "    if (at == end || at + 4 == end) break;             /* nothing, or only its length */\n"
+              "    u32 n = *(volatile u32 *)(ring->data + at), from = at + 4, part = RING - from;\n"
+              "    if (!n || n > RING - 8) { LOGE(\"[ring] a length of %x at %u\", n, at); at = seen; lost = 1; break; }\n"
+              "    if (n < part) part = n;\n"
+              "    copy_fast(picture, (const void *)(ring->data + from), part);\n"
+              "    copy_fast(picture + part, (const void *)ring->data, n - part);\n"
+              "    u32 next = part < n ? ((n + 3) & ~3u) - part : from + ((n + 3) & ~3u);"
+          )
+          new_read_loop = (
+              "    u32 avail = (end - at + RING) % RING;\n"
+              "    if (avail <= 4) break;\n"
+              "    if (at >= RING || RING - at < 4) { LOGE(\"[ring] invalid offset %u\", at); at = end; lost = 1; break; }\n"
+              "    u32 n = *(volatile u32 *)(ring->data + at), from = (at + 4) % RING, part = RING - from;\n"
+              "    if (!n || n > RING - 8 || n + 4 > avail) { LOGE(\"[ring] a length of %x at %u\", n, at); at = end; lost = 1; break; }\n"
+              "    if (n < part) part = n;\n"
+              "    copy_fast(picture, (const void *)(ring->data + from), part);\n"
+              "    if (n > part) copy_fast(picture + part, (const void *)ring->data, n - part);\n"
+              "    u32 next = (from + ((n + 3u) & ~3u)) % RING;"
+          )
+          code = replace_once(code, old_read_loop, new_read_loop, "read_ring safe wraparound")
+
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(code)
+
+          # 3. Translate QML UI strings (quoted literals only, preserving all keys/identifiers)
+          TRANSLATIONS = {
+              "qml/main.qml": [
+                  ('"Look"', '"外观"'),
+                  ('"Home"', '"主页"'),
+                  ('"Phones"', '"手机"'),
+                  ('"Wheel"', '"仪表盘"'),
+                  ('"Car"', '"车辆"'),
+                  ('"Settings"', '"设置"'),
+                  ('"Dashboard"', '"仪表台"'),
+                  ('"Lights off"', '"熄灯游戏"'),
+                  ('"Weather"', '"天气"'),
+                  ('"Fuel prices"', '"油价"'),
+                  ('"Your town"', '"所在城市"'),
+                  ('"The car"', '"车辆状态"'),
+                  ('"to empty"', '"剩余续航"'),
+                  ('"Doors and tyres"', '"车门与胎压"'),
+                  ('"No word yet"', '"暂无数据"'),
+                  ('"Fuel"', '"燃油"'),
+                  ('"Wheel map"', '"仪表盘地图"'),
+                  ('"Android"', '"安卓投屏"'),
+                  ('"Browser"', '"浏览器"'),
+                  ('"News"', '"新闻"'),
+                  ('"Wikipedia"', '"维基百科"'),
+                  ('"Map and next turn"', '"地图与下一转向"'),
+                  ('"Map only"', '"仅地图"'),
+                  ('"Next turn only"', '"仅转向提示"'),
+                  ('"Not available"', '"暂不可用"'),
+                  ('"Tap to stop"', '"点击停止"'),
+                  ('"Tap to try again"', '"点击重试"'),
+                  ('"One moment"', '"请稍候"'),
+                  ('"iPhone connected"', '"iPhone 已连接"'),
+                  ('"Waiting for iPhone"', '"等待 iPhone"'),
+                  ('"Connect iPhone"', '"请连接 iPhone"'),
+                  ('"The car\'s CarPlay picture was not found."', '"未找到车机 CarPlay 画面。"'),
+                  ('"The car\'s CarPlay program did not answer."', '"车机 CarPlay 程序无响应。"'),
+                  ('"The iPhone sent no picture."', '"iPhone 未发送画面。"'),
+                  ('"The car has no second video decoder free."', '"车机没有空闲的第二路视频解码器。"'),
+                  ('"This car has another CarPlay program. Nothing was changed."', '"此车机为其他版本的 CarPlay 程序，未作修改。"'),
+                  ('"The car\'s CarPlay program is out of reach. Nothing was changed."', '"无法访问车机 CarPlay 程序，未作修改。"'),
+                  ('"Asking the iPhone for its picture."', '"正在向 iPhone 请求画面。"'),
+                  ('"Connect the iPhone. CarPlay opens here by itself."', '"请连接 iPhone，CarPlay 将自动在此打开。"'),
+                  ('"Opens small for now. For full view, unplug the iPhone and connect it again."', '"当前为小窗模式，如需全屏请拔下 iPhone 后重插。"'),
+                  ('"Nothing was changed. CarPlay goes on as the car has it."', '"未作任何修改，CarPlay 保持原厂状态运行。"'),
+                  ('"If it stays like this, unplug the iPhone and connect it again."', '"如果一直停留在当前状态，请拔下 iPhone 后重新连接。"'),
+                  ('"Leave Lysview open, unplug the iPhone and connect it again. Then it has the full size."', '"保持 Lysview 开启，拔下 iPhone 后重新连接即可进入全屏。"'),
+                  ('"Leave Lysview open, unplug the iPhone and connect it again. Then it has the car\'s own size."', '"保持 Lysview 开启，拔下 iPhone 后重新连接即可恢复原厂尺寸。"'),
+                  ('"Use CarPlay only in Lysview now. The car\'s own CarPlay view can stay black until you choose the car\'s size and connect the iPhone again."', '"请仅在 Lysview 中使用 CarPlay；恢复原厂尺寸并重连前，原厂 CarPlay 界面可能保持黑屏。"'),
+                  ('"Full size is remembered and set each time Lysview starts, until you choose the car\'s size."', '"已记住全屏设置，每次启动 Lysview 时自动应用，直到切回原厂尺寸。"'),
+                  ('"The iPhone is connected."', '"iPhone 已连接。"'),
+                  ('"This car\'s CarPlay cannot be used."', '"当前车机 CarPlay 无法使用。"'),
+                  ('"Android Auto is connected."', '"Android Auto 已连接。"'),
+                  ('"Connect the iPhone for CarPlay."', '"请连接 iPhone 以使用 CarPlay。"'),
+                  ('"Open full view"', '"打开全屏"'),
+                  ('"Unplug the iPhone and connect it again for the full size."', '"请拔下 iPhone 后重新连接以切换为全屏。"'),
+                  ('"Appearance"', '"外观主题"'),
+                  ('"Like the car"', '"跟随车机"'),
+                  ('"Light"', '"浅色"'),
+                  ('"Dark"', '"深色"'),
+                  ('"Button colour"', '"按钮颜色"'),
+                  ('"Welcome"', '"启动欢迎"'),
+                  ('"The headlamps come on when the app opens"', '"打开应用时亮起大灯效果"'),
+                  ('"Above the car"', '"显示在车辆上方"'),
+                  ('"Shortcuts"', '"快捷方式"'),
+                  ('"The numbers are the order on the home page. To move one to the end, turn it off and on again."', '"数字表示主页显示顺序；如需移到最后，请先关闭再重新开启。"'),
+                  ('"Picture size"', '"画面尺寸"'),
+                  ('"Full view"', '"全屏显示"'),
+                  ('"The car\'s size"', '"原厂尺寸"'),
+                  ('"Now"', '"当前状态"'),
+                  ('"This car has another CarPlay program."', '"此车机为其他版本的 CarPlay 程序。"'),
+                  ('"The car\'s CarPlay program is out of reach."', '"无法访问车机 CarPlay 程序。"'),
+                  ('"Full view after the iPhone is unplugged"', '"拔下并重连 iPhone 后变为全屏"'),
+                  ('"Full view until the iPhone is unplugged"', '"全屏（保持到拔下 iPhone）"'),
+                  ('"Small, as the car sets it"', '"原厂小窗尺寸"'),
+                  ('"Connected with CarPlay"', '"已连接 CarPlay"'),
+                  ('"Not connected"', '"未连接"'),
+                  ('"Live CarPlay"', '"实时 CarPlay"'),
+                  ('"Asking the iPhone for its picture"', '"正在向 iPhone 请求画面"'),
+                  ('"Ready"', '"已就绪"'),
+                  ('"Needs the iPhone"', '"需要连接 iPhone"'),
+                  ('"Connected"', '"已连接"'),
+                  ('"On"', '"已开启"'),
+                  ('"Off"', '"已关闭"'),
+                  ('"Open"', '"打开"'),
+                  ('"Doors, windows and tyres"', '"车门、车窗与胎压"'),
+                  ('"No word from the car yet"', '"尚未收到车机数据"'),
+                  ('"Known. Wrong? Shut all, set again."', '"已记录。如不准确，请关好所有车门车窗后重新设置。"'),
+                  ('"Shut everything first, then set it."', '"请先关闭所有车门车窗，再点击设置。"'),
+                  ('"Set again"', '"重新设置"'),
+                  ('"Set"', '"设置"'),
+                  ('"Not chosen. For weather and fuel."', '"未选择（用于天气和油价查询）。"'),
+                  ('"Change"', '"更改"'),
+                  ('"Choose"', '"选择"'),
+                  ('"Picture of the car"', '"车辆图片"'),
+                  ('"Your own"', '"自定义图片"'),
+                  ('"The app\'s. Your own comes from a USB stick."', '"默认图片（可从 U 盘导入自定义图片）。"'),
+                  ('"iPhone\'s map"', '"iPhone 仪表盘地图"'),
+                  ('"No other screen was found."', '"未找到仪表盘扩展屏幕。"'),
+                  ('"On. Connect the iPhone."', '"已开启，请连接 iPhone。"'),
+                  ('"Unplug the iPhone and connect it again."', '"请拔下 iPhone 后重新连接。"'),
+                  ('"Asking the iPhone for its map."', '"正在向 iPhone 请求地图画面。"'),
+                  ('"The iPhone sends no map."', '"iPhone 未发送地图画面。"'),
+                  ('"Restart Sensus for this layout."', '"请重启 Sensus 车机以应用此布局。"'),
+                  ('"The iPhone did not connect with it."', '"iPhone 未连接仪表盘地图。"'),
+                  ('"It shows"', '"显示内容"'),
+                  ('"Map and turn"', '"地图与转向"'),
+                  ('"Map"', '"仅地图"'),
+                  ('"Next turn"', '"仅转向"'),
+                  ('"Map view"', '"地图视角"'),
+                  ('"Original"', '"原始"'),
+                  ('"Ahead"', '"前视"'),
+                  ('"More ahead"', '"更远前视"'),
+                  ('"Full height"', '"全高地图"'),
+                  ('"Available with a map"', '"需开启地图模式"'),
+                  ('"Extend the map down by 56 pixels"', '"将地图向下扩展 56 像素"'),
+                  ('"The cluster may hide the bottom of the map"', '"仪表盘底部可能遮挡地图边缘"'),
+                  ('"Needs a taller map from the iPhone"', '"需要 iPhone 发送更高的地图画面"'),
+                  ('"Decoded by"', '"解码方式"'),
+                  ('"Processor"', '"CPU 解码"'),
+                  ('"Video chip"', '"硬件解码"'),
+                  ('"Used from the next connection on"', '"下次连接后生效"'),
+                  ('"Miles and mpg"', '"里程与油耗"'),
+                  ('"While there is no iPhone map"', '"无 iPhone 地图时显示"'),
+                  ('"On, with warnings"', '"已开启（含告警）"'),
+                  ('"On. Android Auto\'s map has the place now."', '"已开启（当前由 Android Auto 地图占用）。"'),
+                  ('"On. The map has the place now."', '"已开启（当前由地图占用）。"'),
+                  ('"On. Waiting for the car\'s numbers."', '"已开启，等待车机数据。"'),
+                  ('"Show the car\'s own map behind the wheel first. Turn this feature off if CarPlay stutters, freezes or stops."', '"请先在仪表盘显示原车地图。如出现 CarPlay 卡顿、死机或中断，请关闭此功能。"'),
+                  ('"Test running · Stay parked for 10 seconds"', '"测试运行中 · 请驻车等待 10 秒"'),
+                  ('"Test only while parked · 10 seconds"', '"仅限驻车测试 · 10 秒"'),
+                  ('"Stop test"', '"停止测试"'),
+                  ('"Test 440"', '"测试 440"'),
+                  ('"New game"', '"新游戏"'),
+                  ('"All off after "', '"全部熄灭，共点击 "'),
+                  ('" taps."', '" 次。"'),
+                  ('"A tap also turns the lights next to it. Taps: "', '"点击会同时切换相邻灯光。次数："'),
+              ],
+              "qml/Browser.qml": [
+                  ('"Search or address"', '"搜索或输入网址"'),
+                  ('"Stop"', '"停止"'),
+                  ('"Reload"', '"刷新"'),
+                  ('"The browser stopped. Tap the arrow at the top to open the page again."', '"浏览器已停止，请点击顶部箭头重新打开。"'),
+                  ('"This page did not open. Check that the car is online, then tap the arrow at the top."', '"页面打开失败，请检查车机网络后点击顶部箭头重试。"'),
+                  ('"Starting the browser."', '"正在启动浏览器。"'),
+                  ('"It is the car\'s own web engine, from 2013. Simple pages work best, and it plays no video."', '"使用车机内置网页内核（2013 版），适合轻量网页，不支持视频播放。"'),
+                  ('"Search"', '"搜索"'),
+                  ('"News"', '"新闻"'),
+                  ('"Wikipedia"', '"维基百科"'),
+                  ('"Dashboard"', '"仪表台"'),
+                  ('"Back"', '"后退"'),
+                  ('"Forward"', '"前进"'),
+                  ('"Up"', '"上翻"'),
+                  ('"Down"', '"下翻"'),
+                  ('"Sites"', '"书签"'),
+                  ('"Go"', '"前往"'),
+                  ('"Enter"', '"回车"'),
+              ],
+              "qml/Android.qml": [
+                  ('"Off"', '"已关闭"'),
+                  ('"Turning off"', '"正在关闭"'),
+                  ('"It has ended. Turn it on again."', '"已结束，请重新开启。"'),
+                  ('"Connected, but there is no picture"', '"已连接，但无画面"'),
+                  ('"The picture is off, as the last start failed"', '"因上次启动失败，画面已关闭"'),
+                  ('"Asking the phone for its picture"', '"正在向手机请求画面"'),
+                  ('"Connected"', '"已连接"'),
+                  ('"Starting"', '"正在启动"'),
+                  ('"For Android phones, by cable. Turn it on, then connect the phone. It is remembered for the next start of the car."', '"用于有线连接安卓手机。开启后插入手机即可，下次启动自动记住。"'),
+                  ('"The rest of Lysview works all the same. Tap Try the picture again to have it tried once more."', '"其他功能正常使用。点击重试画面可再次尝试。"'),
+                  ('"Leave the picture with the car\'s home button."', '"按车机主页键退出投屏画面。"'),
+                  ('"Turn off"', '"关闭"'),
+                  ('"Turn on"', '"开启"'),
+                  ('"Map behind the wheel"', '"仪表盘地图"'),
+                  ('"Left off, as the last start failed"', '"因上次启动失败已保持关闭"'),
+                  ('"While navigating. Work in progress."', '"导航时显示（实验功能）。"'),
+                  ('"Off. Work in progress."', '"已关闭（实验功能）。"'),
+                  ('"Text and buttons"', '"文字与按钮大小"'),
+                  ('"Pictures per second"', '"帧率上限"'),
+                  ('"Change"', '"更改"'),
+                  ('"Try the picture again"', '"重试画面"'),
+                  ('"Show Android Auto"', '"显示 Android Auto"'),
+                  ('"Try again"', '"重试"'),
+              ],
+              "qml/Car.qml": [
+                  ('"miles to empty"', '"英里续航"'),
+                  ('"km to empty"', '"公里续航"'),
+                  ('"No word from the car yet"', '"尚未收到车机数据"'),
+                  ('"Set as all shut"', '"设为全部关闭"'),
+                  ('"Open: "', '"未关："'),
+                  ('"A window is open"', '"有车窗未关"'),
+                  ('"Check the tyres"', '"请检查胎压"'),
+                  ('"Low fuel"', '"燃油不足"'),
+                  ('"All shut"', '"全部已关"'),
+                  ('"Doors and boot"', '"车门与后备箱"'),
+                  ('"Windows and roof"', '"车窗与天窗"'),
+                  ('"Tyres"', '"胎压"'),
+                  ('"No warning"', '"正常"'),
+                  ('"Check: "', '"异常："'),
+                  ('"Fuel use now"', '"瞬时油耗"'),
+                  ('"Not told"', '"暂无"'),
+                  ('"Average"', '"平均油耗"'),
+                  ('"driver"', '"主驾门"'),
+                  ('"front passenger"', '"副驾门"'),
+                  ('"behind driver"', '"左后门"'),
+                  ('"behind passenger"', '"右后门"'),
+                  ('"boot"', '"后备箱"'),
+                  ('"roof"', '"天窗"'),
+                  ('"front left"', '"左前轮"'),
+                  ('"front right"', '"右前轮"'),
+                  ('"rear left"', '"左后轮"'),
+                  ('"rear right"', '"右后轮"'),
+                  ('"Driver\'s door is open"', '"主驾车门未关"'),
+                  ('"Passenger\'s door is open"', '"副驾车门未关"'),
+                  ('"Door behind you is open"', '"左后车门未关"'),
+                  ('"Rear passenger\'s door is open"', '"右后车门未关"'),
+                  ('"Boot is open"', '"后备箱未关"'),
+                  ('" doors are open"', '" 扇车门未关"'),
+              ],
+              "qml/Weather.qml": [
+                  ('"Choose your town once. After that the weather follows the car, if the car tells where it is."', '"首次选择所在城市，之后如果车机提供定位将自动跟随。"'),
+                  ('"The weather did not come. Check that the car is online. It is tried again by itself."', '"获取天气失败，请检查网络，稍后会自动重试。"'),
+                  ('"Getting the weather"', '"正在获取天气"'),
+                  ('"Feels like "', '"体感温度 "'),
+              ],
+              "qml/Town.qml": [
+                  ('"Type your town, then tap Find."', '"输入城市名称，然后点击查找。"'),
+                  ('"No answer. Check that the car is online."', '"无响应，请检查车机网络。"'),
+                  ('"No town with that name was found."', '"未找到该城市。"'),
+                  ('"Town"', '"城市"'),
+                  ('"Find"', '"查找"'),
+              ],
+              "qml/Online.qml": [
+                  ('"Where the car is"', '"当前位置"'),
+                  ('"Petrol E10"', '"E10 汽油"'),
+                  ('"Super petrol E5"', '"E5 高标号汽油"'),
+                  ('"Diesel B7"', '"B7 柴油"'),
+                  ('"Premium diesel"', '"高端柴油"'),
+                  ('"Clear"', '"晴"'),
+                  ('"Mostly clear"', '"大部晴朗"'),
+                  ('"Partly cloudy"', '"多云"'),
+                  ('"Cloudy"', '"阴"'),
+                  ('"Fog"', '"雾"'),
+                  ('"Drizzle"', '"毛毛雨"'),
+                  ('"Freezing rain"', '"冻雨"'),
+                  ('"Light rain"', '"小雨"'),
+                  ('"Heavy rain"', '"大雨"'),
+                  ('"Rain"', '"雨"'),
+                  ('"Snow"', '"雪"'),
+                  ('"Showers"', '"阵雨"'),
+                  ('"Snow showers"', '"阵雪"'),
+                  ('"Thunderstorm"', '"雷暴"'),
+                  ('"Tomorrow"', '"明天"'),
+              ],
+              "qml/Place.qml": [
+                  ('"No town yet"', '"未设置城市"'),
+                  ('"Change town"', '"更改城市"'),
+                  ('"Choose town"', '"选择城市"'),
+              ],
+          }
+
+          total_replaced = 0
+          for qpath, pairs in TRANSLATIONS.items():
+              if not os.path.exists(qpath):
+                  print(f"[SKIP] {qpath} missing")
+                  continue
+              with open(qpath, "r", encoding="utf-8") as f:
+                  text = f.read()
+              hits = 0
+              for old, new in pairs:
+                  if old in text:
+                      cnt = text.count(old)
+                      text = text.replace(old, new)
+                      hits += cnt
+              with open(qpath, "w", encoding="utf-8") as f:
+                  f.write(text)
+              total_replaced += hits
+              print(f"[ZH] {qpath}: {hits} replacements")
+          print(f"[ZH] Total replaced literals: {total_replaced}")
+          EOF
+
+      - name: Build VBF package
+        working-directory: src
+        env:
+          USB_VER: ${{ inputs.usb_version }}
+        run: |
+          python build.py usb "$USB_VER"
+          ls -lh build/usb/
+
+      - name: Upload VBF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lysview-2.1.7-ZH-Patched-VBF
+          path: src/build/usb/*.vbf
